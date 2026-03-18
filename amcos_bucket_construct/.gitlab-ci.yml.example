@@ -1,0 +1,55 @@
+# ─────────────────────────────────────────────────────────
+# Construct repo pipeline: builds the wheel and uploads to S3
+# ─────────────────────────────────────────────────────────
+
+variables:
+  ARTIFACTS_BUCKET: "amcos-artifacts-bucket"      # S3 bucket for shared wheels
+  AWS_REGION: "us-gov-west-1"
+
+stages:
+  - build
+  - upload
+
+build-wheel:
+  stage: build
+  image: python:3.9
+  script:
+    - pip install setuptools wheel
+    - python setup.py bdist_wheel
+  artifacts:
+    paths:
+      - dist/*.whl
+
+upload-to-s3:
+  stage: upload
+  image: amazon/aws-cli
+  dependencies:
+    - build-wheel
+  script:
+    - aws s3 cp dist/ s3://${ARTIFACTS_BUCKET}/constructs/ --recursive --exclude "*" --include "*.whl"
+  only:
+    - main
+    - dev
+
+
+# ─────────────────────────────────────────────────────────
+# Glue job repo pipeline: installs the construct then deploys
+# ─────────────────────────────────────────────────────────
+# Add these stages to your existing Glue job .gitlab-ci.yml:
+#
+# deploy-infra:
+#   stage: deploy
+#   image: python:3.9
+#   script:
+#     # Install CDK and the shared construct from S3
+#     - npm install -g aws-cdk
+#     - pip install aws-cdk-lib constructs boto3
+#     - aws s3 cp s3://${ARTIFACTS_BUCKET}/constructs/amcos_bucket_construct-1.0.0-py3-none-any.whl /tmp/
+#     - pip install /tmp/amcos_bucket_construct-1.0.0-py3-none-any.whl
+#
+#     # Deploy the stack
+#     - cdk deploy --all --require-approval never
+#   variables:
+#     BUCKET_NAMES: "bls-oes"
+#     ETL_STAGE: "staged"
+#     PROGRAM: "amcos"

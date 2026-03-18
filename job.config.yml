@@ -1,0 +1,70 @@
+# ============================================================
+# job.config.yml — BLS OES Raw Ingest (Cave-integrated)
+# ============================================================
+
+job:
+  name: bls_oes_ingest
+  description: "Downloads BLS OES ZIP releases, extracts XLSX files, and writes raw Parquet to S3 via Cave"
+  stage: raw
+
+  glue_version: "4.0"
+  python_version: "3"
+  worker_type: G.1X
+  number_of_workers: 4
+  timeout_minutes: 120
+  max_retries: 1
+
+  default_arguments:
+    "--enable-metrics": "true"
+    "--enable-continuous-cloudwatch-log": "true"
+    "--TempDir": ""                                   # Auto-filled
+
+    # Cave dependency — loaded from S3 at runtime
+    # UPDATE this path to match your Cave module location in S3
+    "--extra-py-files": "s3://amcos-general/dependencies/cave.py"
+
+    # Additional Python packages needed by the job
+    "--additional-python-modules": "openpyxl==3.1.2"
+
+    # BLS release parameters — change to target a different year/release
+    "--BLS_RELEASE_YEAR":  "2024"
+    "--BLS_RELEASE_MONTH": "may"
+
+    # Which datasets to ingest (comma-separated).
+    # Allowed values: national, state, metro, industry, all_data
+    "--DATASETS": "national,metro"
+
+    # BLS base URL (override for proxy/mirror)
+    "--BLS_BASE_URL": "https://www.bls.gov"
+
+    # Set to "true" to force re-download of files already in S3
+    "--redownload": "false"
+
+# Cave derives bucket names automatically:
+#   raw bucket:  bls-raw-{environment}     (environment = dev|prod based on account ID)
+#   folder:      oes
+#   archive:     oes/archive/
+#
+# The buckets below are kept for reference / CDK template use only.
+buckets:
+  target:  bls-raw-dev       # Must match Cave convention: {datasourcename}-{phase}-{environment}
+  temp:    bls-raw-dev
+  scripts: amcos-general
+
+iam:
+  role_arn: "arn:aws:iam::123456789012:role/bls-Glue"
+
+# Cave registers the Glue table automatically via to_glue_table().
+#   database:  bls_staged   (Cave convention for non-curated phases)
+#   table:     oes
+#   location:  s3://bls-raw-{env}/oes/
+catalog:
+  database_name: bls_staged
+  table_name: oes
+  table_description: "BLS OES occupational employment and wage estimates (all datasets)"
+  input_format:  "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat"
+  output_format: "org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat"
+  serde_info:
+    serialization_library: "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe"
+    parameters:
+      serialization.format: "1"

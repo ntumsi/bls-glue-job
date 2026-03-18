@@ -1,0 +1,21 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -m pytest test_cave_spark.py test_bls_data.py -v)",
+      "Bash(pip install pytest)",
+      "Bash(python -m pytest test_cave_spark.py test_bls_data.py -v --tb=short)",
+      "Bash(python -m pytest test_cave_spark.py::TestCallGlueJob::test_call_success -v --tb=long)",
+      "Bash(python -m pytest test_cave_spark.py::TestCaveInit test_cave_spark.py::TestCallGlueJob::test_call_success -v --tb=long)",
+      "Bash(python -m pytest test_cave_spark.py::TestPutToLog test_cave_spark.py::TestCallGlueJob::test_call_success -v --tb=long)",
+      "Bash(python -m pytest test_cave_spark.py::TestRaiseError test_cave_spark.py::TestCallGlueJob::test_call_success -v --tb=long)",
+      "Bash(python -m pytest test_cave_spark.py::TestCheckDateFormat test_cave_spark.py::TestCallGlueJob::test_call_success -v --tb=long)",
+      "Bash(python -m pytest test_cave_spark.py::TestGetJobParamRedownload::test_redownload_true test_cave_spark.py::TestCallGlueJob::test_call_success -v --tb=long)",
+      "Bash(python -m pytest test_cave_spark.py -k \"test_redownload_true or test_redownload_false or test_call_success\" -v --tb=long)",
+      "Bash(python -m pytest test_cave_spark.py -v --tb=line)",
+      "Bash(python -m pytest test_bls_data.py -v --tb=short)",
+      "Bash(python -m pytest test_bls_data.py -v)",
+      "Bash(python -m venv .venv)",
+      "Bash(.venv/Scripts/python -m pytest test_bls_data.py -v)"
+    ]
+  }
+}

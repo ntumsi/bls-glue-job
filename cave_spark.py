@@ -339,6 +339,43 @@ class Cave:
             )
             return None
 
+    def get_job_params(self, param_names: list) -> dict:
+        """Resolve multiple Glue job parameters at once via getResolvedOptions."""
+        try:
+            args = getResolvedOptions(sys.argv, param_names)
+            self.put_to_log(
+                area=self.area_job,
+                rulename="get_job_params",
+                rulestatus="info",
+                ruledetail=f"resolved params: {list(args.keys())}",
+            )
+            return args
+        except Exception as e:
+            self.put_to_log(
+                area=self.area_job,
+                rulename="get_job_params",
+                rulestatus="failed",
+                ruledetail=f"failed to resolve params {param_names}: {e}",
+            )
+            raise
+
+    def pandas_to_spark(self, pdf, numeric_columns=None):
+        """
+        Convert a pandas DataFrame to a Spark DataFrame.
+        Optionally casts columns in numeric_columns to numeric before conversion.
+        Adds an _ingested_at timestamp column.
+        """
+        pdf.columns = [c.replace(".", "_").replace(" ", "_") for c in pdf.columns]
+
+        if numeric_columns:
+            for col in numeric_columns:
+                if col in pdf.columns:
+                    pdf[col] = pd.to_numeric(pdf[col], errors="coerce")
+
+        sdf = self.spark.createDataFrame(pdf)
+        sdf = sdf.withColumn("_ingested_at", F.current_timestamp())
+        return sdf
+
     def call_glue_job(self, jobname: str, params: dict = {}):
         """Call another glue job."""
         glue_client = boto3.client("glue")

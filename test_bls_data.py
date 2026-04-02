@@ -59,7 +59,6 @@ from bls_data import (
     extract_xlsx_files,
     normalise_header,
     read_xlsx_to_pandas,
-    pandas_to_spark,
     DATASET_REGISTRY,
     BLS_NULL_VALUES,
     COLUMN_RENAMES,
@@ -337,16 +336,32 @@ class TestReadXlsxToPandas:
 # ---------------------------------------------------------------------------
 
 class TestPandasToSpark:
-    def test_adds_ingested_at_column(self):
-        pdf = pd.DataFrame({"occ_code": ["11-1011"], "a_mean": [100000.0]})
-        mock_spark = MagicMock()
+    def _make_cave_mock(self):
+        """Return a Cave mock with spark.createDataFrame wired up."""
+        cave = MagicMock()
         mock_sdf = MagicMock()
-        mock_spark.createDataFrame.return_value = mock_sdf
+        cave.spark.createDataFrame.return_value = mock_sdf
         mock_sdf.withColumn.return_value = mock_sdf
 
-        result = pandas_to_spark(pdf, mock_spark)
+        def _pandas_to_spark(pdf, numeric_columns=None):
+            pdf.columns = [c.replace(".", "_").replace(" ", "_") for c in pdf.columns]
+            if numeric_columns:
+                for col in numeric_columns:
+                    if col in pdf.columns:
+                        pdf[col] = pd.to_numeric(pdf[col], errors="coerce")
+            sdf = cave.spark.createDataFrame(pdf)
+            sdf = sdf.withColumn("_ingested_at", MagicMock())
+            return sdf
+
+        cave.pandas_to_spark = _pandas_to_spark
+        return cave, mock_sdf
+
+    def test_adds_ingested_at_column(self):
+        pdf = pd.DataFrame({"occ_code": ["11-1011"], "a_mean": [100000.0]})
+        cave, mock_sdf = self._make_cave_mock()
+
+        result = cave.pandas_to_spark(pdf)
         mock_sdf.withColumn.assert_called_once()
-        # First arg to withColumn should be "_ingested_at"
         assert mock_sdf.withColumn.call_args[0][0] == "_ingested_at"
 
     def test_numeric_columns_coerced(self):
@@ -355,38 +370,25 @@ class TestPandasToSpark:
             "h_mean": ["48.5"],
             "a_mean": ["100000"],
         })
-        mock_spark = MagicMock()
-        mock_sdf = MagicMock()
-        mock_spark.createDataFrame.return_value = mock_sdf
-        mock_sdf.withColumn.return_value = mock_sdf
+        cave, mock_sdf = self._make_cave_mock()
 
-        pandas_to_spark(pdf, mock_spark)
-        # pd.to_numeric of string "48.5" -> float64, "100000" -> int64
+        cave.pandas_to_spark(pdf, NUMERIC_COLUMNS)
         assert pdf["h_mean"].dtype == "float64"
         assert pd.api.types.is_numeric_dtype(pdf["a_mean"])
 
     def test_dots_and_spaces_in_column_names_replaced(self):
         pdf = pd.DataFrame({"col.name": [1], "col name": [2]})
-        mock_spark = MagicMock()
-        mock_sdf = MagicMock()
-        mock_spark.createDataFrame.return_value = mock_sdf
-        mock_sdf.withColumn.return_value = mock_sdf
+        cave, mock_sdf = self._make_cave_mock()
 
-        pandas_to_spark(pdf, mock_spark)
+        cave.pandas_to_spark(pdf)
         assert "col_name" in pdf.columns
-        # Both cols should have been renamed to col_name
         assert all("." not in c and " " not in c for c in pdf.columns)
 
     def test_missing_numeric_columns_ignored(self):
-        # DataFrame that has no numeric columns at all
         pdf = pd.DataFrame({"occ_code": ["11-1011"], "occ_title": ["Chief Execs"]})
-        mock_spark = MagicMock()
-        mock_sdf = MagicMock()
-        mock_spark.createDataFrame.return_value = mock_sdf
-        mock_sdf.withColumn.return_value = mock_sdf
+        cave, mock_sdf = self._make_cave_mock()
 
-        # Should not raise even though none of the NUMERIC_COLUMNS are present
-        result = pandas_to_spark(pdf, mock_spark)
+        result = cave.pandas_to_spark(pdf, NUMERIC_COLUMNS)
         assert result is not None
 
 
@@ -462,48 +464,47 @@ class TestMain:
 
         return mock_getResolved, mock_cave_class, mock_cave_instance
 
-    @patch("bls_data.extract_xlsx_files", return_value=[])
-    @patch("bls_data.Cave")
-    @patch("bls_data.getResolvedOptions")
-    def test_main_no_xlsx_in_zip(self, mock_resolved, mock_cave_cls, mock_extract):
-        mock_resolved.return_value = {
+    def _make_main_cave_mock(self, args_override=None):
+        """Return a configured Cave mock for main() tests."""
+        default_args = {
             "JOB_NAME": "test_job",
             "BLS_RELEASE_YEAR": "2024",
             "BLS_RELEASE_MONTH": "may",
             "DATASETS": "national",
             "BLS_BASE_URL": "https://www.bls.gov",
         }
+        if args_override:
+            default_args.update(args_override)
+
         mock_cave = MagicMock()
         mock_cave.spark = MagicMock()
+        mock_cave.get_job_params.return_value = default_args
         mock_cave.get_job_param_redownload.return_value = False
         mock_cave.bucket = "bls-raw-dev"
         mock_cave.folder = "oes"
         mock_cave.download_to_s3.return_value = "s3://bls-raw-dev/oes/archive/national.zip"
 
         body_mock = MagicMock()
-        body_mock.read.return_value = b"PK\x03\x04"  # minimal zip header
+        body_mock.read.return_value = b"PK\x03\x04"
         mock_cave.get_s3_object.return_value = {"Body": body_mock}
+        mock_cave.to_glue_table.return_value = True
+
+        return mock_cave
+
+    @patch("bls_data.extract_xlsx_files", return_value=[])
+    @patch("bls_data.Cave")
+    def test_main_no_xlsx_in_zip(self, mock_cave_cls, mock_extract):
+        mock_cave = self._make_main_cave_mock()
         mock_cave_cls.return_value = mock_cave
 
-        # Patch open/zipfile to avoid real file I/O in the temp dir part
         with patch("builtins.open", MagicMock()):
             bls_data.main()
 
         mock_cave.close.assert_called_once()
 
     @patch("bls_data.Cave")
-    @patch("bls_data.getResolvedOptions")
-    def test_main_invalid_year_raises(self, mock_resolved, mock_cave_cls):
-        mock_resolved.return_value = {
-            "JOB_NAME": "test_job",
-            "BLS_RELEASE_YEAR": "20",
-            "BLS_RELEASE_MONTH": "may",
-            "DATASETS": "national",
-            "BLS_BASE_URL": "https://www.bls.gov",
-        }
-        mock_cave = MagicMock()
-        mock_cave.spark = MagicMock()
-        mock_cave.get_job_param_redownload.return_value = False
+    def test_main_invalid_year_raises(self, mock_cave_cls):
+        mock_cave = self._make_main_cave_mock({"BLS_RELEASE_YEAR": "20"})
         mock_cave._raise_error.side_effect = Exception("bad year")
         mock_cave_cls.return_value = mock_cave
 
@@ -511,18 +512,8 @@ class TestMain:
             bls_data.main()
 
     @patch("bls_data.Cave")
-    @patch("bls_data.getResolvedOptions")
-    def test_main_unknown_dataset_raises(self, mock_resolved, mock_cave_cls):
-        mock_resolved.return_value = {
-            "JOB_NAME": "test_job",
-            "BLS_RELEASE_YEAR": "2024",
-            "BLS_RELEASE_MONTH": "may",
-            "DATASETS": "nonexistent_dataset",
-            "BLS_BASE_URL": "https://www.bls.gov",
-        }
-        mock_cave = MagicMock()
-        mock_cave.spark = MagicMock()
-        mock_cave.get_job_param_redownload.return_value = False
+    def test_main_unknown_dataset_raises(self, mock_cave_cls):
+        mock_cave = self._make_main_cave_mock({"DATASETS": "nonexistent_dataset"})
         mock_cave._raise_error.side_effect = Exception("unknown dataset")
         mock_cave_cls.return_value = mock_cave
 

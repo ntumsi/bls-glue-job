@@ -37,7 +37,6 @@ Runtime arguments
 --redownload           (optional) "true" to force re-download of existing files
 """
 
-import sys
 import os
 import zipfile
 import time
@@ -46,10 +45,6 @@ from typing import Optional
 
 import pandas as pd
 import openpyxl  # required by read_xlsx_to_pandas
-
-from awsglue.utils import getResolvedOptions
-from pyspark.sql import SparkSession, DataFrame
-from pyspark.sql import functions as F
 
 # Cave is loaded via --extra-py-files from the S3 dependency bucket
 from cave_spark import Cave
@@ -186,56 +181,59 @@ def read_xlsx_to_pandas(xlsx_path: str, dataset: str, cave: Cave) -> Optional[pd
     wb = openpyxl.load_workbook(xlsx_path, read_only=True, data_only=True)
     sheet_frames = []
 
-    for sheet_name in wb.sheetnames:
-        ws = wb[sheet_name]
-        data = list(ws.values)
+    try:
+        for sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            data = list(ws.values)
 
-        if len(data) < 2:
-            continue
-
-        raw_headers = [str(c) if c is not None else "" for c in data[0]]
-        norm_headers = [
-            COLUMN_RENAMES.get(normalise_header(h), normalise_header(h))
-            for h in raw_headers
-        ]
-
-        rows = [list(row) for row in data[1:] if any(c is not None for c in row)]
-        if not rows:
-            continue
-
-        df = pd.DataFrame(rows, columns=norm_headers)
-        df = df.dropna(axis=1, how="all")
-
-        # Replace BLS suppression values with None in numeric columns
-        for col in df.columns:
-            if col not in NUMERIC_COLUMNS:
+            if len(data) < 2:
                 continue
-            mask = df[col].astype(str).str.strip().isin(BLS_NULL_VALUES)
-            df.loc[mask, col] = None
-            df[col] = pd.to_numeric(df[col], errors="coerce")
 
-        # Clean string columns
-        str_cols = [c for c in df.columns if c not in NUMERIC_COLUMNS]
-        for col in str_cols:
-            df[col] = (
-                df[col]
-                .astype(str)
-                .str.strip()
-                .replace({"None": None, "nan": None, "": None})
+            raw_headers = [str(c) if c is not None else "" for c in data[0]]
+            norm_headers = [
+                COLUMN_RENAMES.get(normalise_header(h), normalise_header(h))
+                for h in raw_headers
+            ]
+
+            rows = [list(row) for row in data[1:] if any(c is not None for c in row)]
+            if not rows:
+                continue
+
+            df = pd.DataFrame(rows, columns=norm_headers)
+            # Drop duplicate columns (can happen when multiple headers normalise to the same name)
+            df = df.loc[:, ~df.columns.duplicated()]
+            df = df.dropna(axis=1, how="all")
+
+            # Replace BLS suppression values with None in numeric columns
+            for col in df.columns:
+                if col not in NUMERIC_COLUMNS:
+                    continue
+                mask = df[col].astype(str).str.strip().isin(BLS_NULL_VALUES)
+                df.loc[mask, col] = None
+                df[col] = pd.to_numeric(df[col], errors="coerce")
+
+            # Clean string columns
+            str_cols = [c for c in df.columns if c not in NUMERIC_COLUMNS]
+            for col in str_cols:
+                df[col] = (
+                    df[col]
+                    .astype(str)
+                    .str.strip()
+                    .replace({"None": None, "nan": None, "": None})
+                )
+
+            df["_dataset"] = dataset
+            df["_source_file"] = f"{filename}:{sheet_name}"
+
+            sheet_frames.append(df)
+            cave.put_to_log(
+                area="job",
+                rulename="read_xlsx",
+                rulestatus="info",
+                ruledetail=f"sheet '{sheet_name}': {len(df):,} rows, {len(df.columns)} cols",
             )
-
-        df["_dataset"] = dataset
-        df["_source_file"] = f"{filename}:{sheet_name}"
-
-        sheet_frames.append(df)
-        cave.put_to_log(
-            area="job",
-            rulename="read_xlsx",
-            rulestatus="info",
-            ruledetail=f"sheet '{sheet_name}': {len(df):,} rows, {len(df.columns)} cols",
-        )
-
-    wb.close()
+    finally:
+        wb.close()
 
     if not sheet_frames:
         cave.put_to_log(
@@ -256,44 +254,26 @@ def read_xlsx_to_pandas(xlsx_path: str, dataset: str, cave: Cave) -> Optional[pd
     return combined
 
 
-def pandas_to_spark(pdf: pd.DataFrame, spark: SparkSession) -> DataFrame:
-    """
-    Convert pandas DataFrame to Spark DataFrame.
-    All columns arrive as string or double to avoid schema inference surprises.
-    Adds _ingested_at timestamp.
-    """
-    pdf.columns = [c.replace(".", "_").replace(" ", "_") for c in pdf.columns]
-
-    for col in NUMERIC_COLUMNS:
-        if col in pdf.columns:
-            pdf[col] = pd.to_numeric(pdf[col], errors="coerce")
-
-    sdf = spark.createDataFrame(pdf)
-    sdf = sdf.withColumn("_ingested_at", F.current_timestamp())
-    return sdf
-
-
 # ── Entry point ──────────────────────────────────────────────────────────────
 
 def main():
     # ── Glue job parameters ──────────────────────────────────────────────────
-    args = getResolvedOptions(sys.argv, [
-        "JOB_NAME",
-        "BLS_RELEASE_YEAR",
-        "BLS_RELEASE_MONTH",
-        "DATASETS",
-        "BLS_BASE_URL",
-    ])
-
     # ── Initialise Cave ──────────────────────────────────────────────────────
     cave = Cave(
         program="bls",
         datasourcename="bls",
         datasetname="oes",
         phase="raw",
-        jobname=args["JOB_NAME"],
     )
-    spark = cave.spark
+
+    args = cave.get_job_params([
+        "JOB_NAME",
+        "BLS_RELEASE_YEAR",
+        "BLS_RELEASE_MONTH",
+        "DATASETS",
+        "BLS_BASE_URL",
+    ])
+    cave.jobname = args["JOB_NAME"]
     redownload = cave.get_job_param_redownload()
 
     release_year = args["BLS_RELEASE_YEAR"].strip()
@@ -428,7 +408,7 @@ def main():
                 )
 
                 # 6. Convert to Spark DataFrame
-                sdf = pandas_to_spark(combined_pdf, spark)
+                sdf = cave.pandas_to_spark(combined_pdf, NUMERIC_COLUMNS)
                 all_spark_dfs.append(sdf)
 
                 elapsed = time.time() - t0
